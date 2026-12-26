@@ -62,6 +62,16 @@ public sealed class World : IDisposable
     private int _maxRivers = 64;
     private float _riverScale = 1f;
 
+    /// <summary>
+    /// The <see cref="WorldBuilder.GeneratorVersion"/> that generated this terrain. A planet loaded from a save keeps the
+    /// version it was saved with, so it differs from the library's when the generator has changed since.
+    /// <see cref="Recompute"/> sets it to the library's, because it re-derives the terrain with today's stages.
+    /// </summary>
+    public int GeneratorVersion { get; internal set; } = WorldBuilder.GeneratorVersion;
+
+    /// <summary>Plate count the world was built with; sizes the plate table when it is loaded again.</summary>
+    internal int PlateCount { get; set; }
+
     internal World(WorldMap map, int seed)
     {
         Map = map;
@@ -76,6 +86,19 @@ public sealed class World : IDisposable
         _pipeline = pipeline;
         _maxRivers = maxRivers;
         _riverScale = riverScale;
+    }
+
+    /// <summary>
+    /// Writes the generated planet to <paramref name="stream"/>: every tile layer (hand edits included) and the river, water
+    /// body, range and deposit catalogs. Read it back with <see cref="WorldBuilder.Load"/>. Storing the planet, rather than
+    /// only its seed, is what keeps a save's map unchanged when a later release generates something else from that seed.
+    /// <see cref="History"/> has its own stream (<see cref="HistoryCatalog.Save"/>). Region and local maps are not saved:
+    /// they are derived on demand, by whatever version of the library is running. Must not overlap a writer (see the class remarks).
+    /// </summary>
+    public void SavePlanet(Stream stream)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        PlanetStream.Write(this, stream);
     }
 
     /// <summary>True when the world was built with <see cref="WorldBuilder.WithUserEdits"/>.</summary>
@@ -106,6 +129,7 @@ public sealed class World : IDisposable
     {
         if (!Editable) throw new InvalidOperationException("Build the world with WithUserEdits() to recompute it.");
         _pipeline!.ExecuteRange(Map, StageOrder.Elevation, StageOrder.LandCapacity);
+        GeneratorVersion = WorldBuilder.GeneratorVersion;
         Rivers.Rivers.Clear();
         WaterBodies.Bodies.Clear();
         Ranges.Features.Clear();

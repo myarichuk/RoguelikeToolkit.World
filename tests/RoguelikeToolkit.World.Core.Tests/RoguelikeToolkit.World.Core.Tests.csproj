@@ -34,4 +34,9 @@
                       Condition="'$(CoreTargetFramework)' != ''" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Files written by released formats; they are never regenerated. -->
+    <None Include="Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

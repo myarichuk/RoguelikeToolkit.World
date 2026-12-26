@@ -46,6 +46,12 @@ public sealed class WorldBuilder
     /// </summary>
     public const int MaxSupportedSize = 7;
 
+    /// <summary>
+    /// Version of what the generator produces: it goes up whenever the same seed and configuration start giving a different
+    /// world. Compare it with <see cref="World.GeneratorVersion"/> to tell whether a loaded planet came from another generator.
+    /// </summary>
+    public static int GeneratorVersion => 1;
+
     /// <summary>Sets the planet's subdivision level (default 3), which gives <c>10 * 4^size + 2</c> tiles. Throws <see cref="ArgumentOutOfRangeException"/> outside 0..<see cref="MaxSupportedSize"/>.</summary>
     public WorldBuilder WithSize(int size)
     {
@@ -244,7 +250,7 @@ public sealed class WorldBuilder
         var map = new WorldMap(_size, _filePath);
         try
         {
-            return Build(map);
+            return Build(map, null, null);
         }
         catch
         {
@@ -254,30 +260,84 @@ public sealed class WorldBuilder
         }
     }
 
-    private World Build(WorldMap map)
+    /// <summary>
+    /// Restores a planet written by <see cref="World.SavePlanet"/> without generating anything: the terrain is the saved one
+    /// even when this library's generator has moved on. Seed, size, plate count and planet parameters come from the save and
+    /// replace this builder's; hand-edit and land-use layers are present when the save has them. The rest of the builder
+    /// (stages, their settings, history options) is what <see cref="World.Recompute"/> and
+    /// <see cref="World.RegenerateHistory"/> will run, so configure it as for the original <see cref="Build"/>.
+    /// </summary>
+    /// <param name="planet">Stream positioned at the start of a saved planet; it is left positioned just after it.</param>
+    /// <param name="history">The history saved with the planet (<see cref="HistoryCatalog.Load"/>), or null for an empty one. The world takes it over.</param>
+    /// <returns>The restored world, which the caller owns and must dispose.</returns>
+    /// <exception cref="InvalidDataException">The stream is not a saved planet, is damaged or cut short, comes from a newer
+    /// library, needs a custom insolation model this builder lacks, or has no land-use layers although <see cref="WithLandUse"/> was asked for.</exception>
+    /// <exception cref="ArgumentException"><paramref name="history"/> belongs to a world with another seed.</exception>
+    /// <exception cref="InvalidOperationException">The builder has a file path: a loaded planet lives in memory.</exception>
+    public World Load(Stream planet, HistoryCatalog? history = null)
     {
+        ArgumentNullException.ThrowIfNull(planet);
+        if (_filePath != null) throw new InvalidOperationException("A planet is loaded into memory; do not combine Load with WithFilePath.");
+        try
+        {
+            var header = PlanetStream.ReadHeader(planet);
+            if (history != null && history.Seed != header.Seed)
+                throw new ArgumentException($"The history belongs to seed {history.Seed}, the planet to seed {header.Seed}.", nameof(history));
+            var map = new WorldMap(header.Size, null);
+            try
+            {
+                return Build(map, new SavedPlanet(header, planet), history);
+            }
+            catch
+            {
+                map.Dispose();
+                throw;
+            }
+        }
+        catch (EndOfStreamException e)
+        {
+            throw new InvalidDataException("The saved planet is cut short.", e);
+        }
+    }
+
+    private sealed record SavedPlanet(PlanetStream.Header Header, Stream Stream);
+
+    // Builds the world by running the pipeline, or, given a saved planet, by filling the same layers from it. Both paths
+    // share this method so that a loaded world carries exactly the stages a built one has.
+    private World Build(WorldMap map, SavedPlanet? saved, HistoryCatalog? savedHistory)
+    {
+        int seed = saved?.Header.Seed ?? _seed;
+        int plateCount = saved?.Header.PlateCount ?? _seedCount;
+        bool userEdits = _userEdits || saved?.Header.Has<UserEditInfo>() == true;
+        bool landUse = _landUse || saved?.Header.Has<LandUseInfo>() == true;
+
         // Field layers (dense, in-store). Feature catalogs attach to World, not the store.
-        var platesLayer = new TectonicPlateLayer(map.DataStore, _seedCount, _seed);
+        var platesLayer = new TectonicPlateLayer(map.DataStore, plateCount, seed);
         map.RegisterLayer<TectonicPlate>(platesLayer);
         map.RegisterLayer<ElevationInfo>(new ElevationLayer(map.DataStore));
         map.RegisterLayer<HydrologyInfo>(new HydrologyLayer(map.DataStore));
         map.RegisterLayer<ClimateInfo>(new ClimateLayer(map.DataStore));
-        map.RegisterLayer<BiomeInfo>(new BiomeLayer(map.DataStore, _seed,
+        map.RegisterLayer<BiomeInfo>(new BiomeLayer(map.DataStore, seed,
             platesLayer));
-        if (_userEdits) map.RegisterLayer<UserEditInfo>(new UserEditLayer(map.DataStore));
-        if (_landUse)
+        if (userEdits) map.RegisterLayer<UserEditInfo>(new UserEditLayer(map.DataStore));
+        if (landUse)
         {
             map.RegisterLayer<LandCapacityInfo>(new LandCapacityLayer(map.DataStore));
             map.RegisterLayer<LandUseInfo>(new LandUseLayer(map.DataStore));
         }
         map.DataStore.Allocate();
+        if (saved != null)
+            PlanetStream.ReadLayers(saved.Header, map.DataStore, saved.Stream, static type => type == typeof(UserEditInfo));
 
-        HistoryCatalog? history = null;
+        HistoryCatalog? history = savedHistory;
         var pipeline = new WorldGenerationPipeline();
         if (_history)
         {
-            history = new HistoryCatalog(_seed);
-            _scalarConfig?.Invoke(history.Scalars);
+            if (history == null)
+            {
+                history = new HistoryCatalog(seed);
+                _scalarConfig?.Invoke(history.Scalars); // a loaded catalog already carries the scalars it was saved with
+            }
             map.SetAttachment(history);
             map.SetAttachment(_historyConfig);
             pipeline.AddStage(new CultureSeedStage());
@@ -287,21 +347,28 @@ public sealed class WorldBuilder
             pipeline.AddStage(driver);
         }
         HydrologyStage? hydrologyStage = null;
-        PlanetParameters planet = new PlanetParameters();
+        PlanetParameters planet = saved?.Header.Planet ?? new PlanetParameters();
         float riverScale = 1f;
         if (_useDefaults)
         {
-            var tectonics = new TectonicPlateGenerationStage(_seedCount, _seed);
+            var tectonics = new TectonicPlateGenerationStage(plateCount, seed);
             if (_balancedPlates) ApplyBalancedPlates(tectonics);
             _tectonicsConfig?.Invoke(tectonics);
             pipeline.AddStage(tectonics);
-            var elevation = new ElevationGenerationStage(_seed);
+            var elevation = new ElevationGenerationStage(seed);
             if (_balancedPlates) elevation.ReferenceTileCount = ElevationReferenceTileCount;
             _elevationConfig?.Invoke(elevation);
             pipeline.AddStage(elevation);
-            var climate = new ClimateStage(_seed);
+            var climate = new ClimateStage(seed);
             _climateConfig?.Invoke(climate);
             climate.CurrentsInRefreshPassOnly = _climateRefresh;
+            if (saved != null)
+            {
+                if (saved.Header.CustomInsolation)
+                    planet.Insolation = climate.Planet?.Insolation
+                        ?? throw new InvalidDataException("The planet was generated with a custom insolation model; pass the same one with WithPlanet.");
+                climate.Planet = planet;
+            }
             planet = climate.Planet ?? planet;
             pipeline.AddStage(climate);
             hydrologyStage = new HydrologyStage();
@@ -312,27 +379,33 @@ public sealed class WorldBuilder
             pipeline.AddStage(erosion);
             if (_islandChains) // ties erosion's order; the stable sort keeps it after erosion and ahead of the refresh
             {
-                var chains = new IslandChainStage(_seed);
+                var chains = new IslandChainStage(seed);
                 if (_balancedPlates) chains.Options.BridgeReach = 2; // balanced plates leave wider land beside each ribbon, which bridges the straits
                 _islandChainsConfig?.Invoke(chains);
                 pipeline.AddStage(chains);
             }
             if (_climateRefresh) pipeline.AddStage(new ClimateRefreshStage(climate)); // ties erosion's order; the stable sort keeps it after
             pipeline.AddStage(hydrologyStage);
-            var biomes = new BiomeGenerationStage(_seed) { RiverThresholdScale = riverScale };
+            var biomes = new BiomeGenerationStage(seed) { RiverThresholdScale = riverScale };
             _biomesConfig?.Invoke(biomes);
             pipeline.AddStage(biomes);
         }
-        if (_landUse) pipeline.AddStage(new LandCapacityStage());
+        if (landUse) pipeline.AddStage(new LandCapacityStage());
         foreach (var s in _extraStages) pipeline.AddStage(s);
-        if (_landUse) pipeline.AddStage(new LandUseResolveStage());
+        if (landUse) pipeline.AddStage(new LandUseResolveStage());
 
-        pipeline.Execute(map);
+        if (saved == null) pipeline.Execute(map);
 
-        var world = new World(map, _seed) { Planet = planet };
-        world.History = history ?? new HistoryCatalog(_seed);
+        var world = new World(map, seed)
+        {
+            Planet = planet,
+            PlateCount = plateCount,
+            GeneratorVersion = saved?.Header.GeneratorVersion ?? GeneratorVersion,
+        };
+        world.History = history ?? new HistoryCatalog(seed);
         world.Attach(pipeline, hydrologyStage?.MaxRivers ?? new HydrologyStage().MaxRivers, riverScale);
-        world.PopulateFeatureCatalogs();
+        if (saved == null) world.PopulateFeatureCatalogs();
+        else PlanetStream.ReadCatalogs(world, saved.Stream);
         world.RebuildIndex();
         return world;
     }
