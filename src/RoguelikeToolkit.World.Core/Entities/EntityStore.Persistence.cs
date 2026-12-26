@@ -14,6 +14,8 @@ public sealed partial class EntityStore
     private ulong _chainId;
     private ulong _sequence;
     private ulong[] _genBaseline = Array.Empty<ulong>();
+    // Set while the store's chain on disk still has older columns than the store; null otherwise.
+    private ColumnUpgrades? _chainUpgrades;
 
     private int UsedChunks => (_highWater + ChunkSize - 1) >> ChunkShift;
 
@@ -55,18 +57,33 @@ public sealed partial class EntityStore
             for (int k = 0; k < UsedChunks; k++) c.WriteChunk(stream, k, UsedInChunk(k, _highWater));
         }
         Checkpoint();
+        _chainUpgrades = null;
     }
 
     /// <summary>
     /// Replaces the contents with a snapshot. The same columns must already be registered
     /// (in the same order); a mismatch throws <see cref="InvalidDataException"/> and leaves the store unchanged.
     /// </summary>
-    public void Load(Stream stream)
+    public void Load(Stream stream) => LoadSnapshot(stream, null);
+
+    /// <summary>
+    /// Replaces the contents with a snapshot whose columns differ from the registered ones, as <paramref name="upgrades"/>
+    /// describes; columns without a rule must match a registered column by type name and size, in any order. Every saved
+    /// column must end up somewhere and every registered column must come from somewhere, otherwise this throws
+    /// <see cref="InvalidDataException"/> and leaves the store unchanged. Deltas of the same chain can still be applied with
+    /// <see cref="LoadDelta"/>, but writing a new one needs a <see cref="Save"/> first.
+    /// </summary>
+    public void Load(Stream stream, ColumnUpgrades upgrades)
+    {
+        ArgumentNullException.ThrowIfNull(upgrades);
+        LoadSnapshot(stream, upgrades);
+    }
+
+    private void LoadSnapshot(Stream stream, ColumnUpgrades? upgrades)
     {
         Span<byte> head = stackalloc byte[40];
         stream.ReadExactly(head);
-        if (BitConverter.ToUInt32(head.Slice(0, 4)) != SnapshotMagic || BitConverter.ToInt32(head.Slice(4, 4)) != SnapshotVersion)
-            throw new InvalidDataException("Not an entity snapshot, or an unsupported version.");
+        CheckVersion(head, SnapshotMagic, SnapshotVersion, "snapshot");
         int highWater = BitConverter.ToInt32(head.Slice(8, 4));
         int freeCount = BitConverter.ToInt32(head.Slice(12, 4));
         int alive = BitConverter.ToInt32(head.Slice(16, 4));
@@ -76,8 +93,7 @@ public sealed partial class EntityStore
         if (highWater < 0 || freeCount < 0 || freeCount > highWater || alive < 0 || alive > highWater
             || (long)alive + freeCount != highWater)
             throw new InvalidDataException("Corrupt entity snapshot header.");
-        if (columnCount != _columns.Count)
-            throw new InvalidDataException($"Snapshot has {columnCount} columns but {_columns.Count} are registered.");
+        CheckColumnCount(columnCount, upgrades, "Snapshot");
 
         // Read into temporaries first so a bad snapshot cannot half-overwrite the store.
         // Nothing is sized from the header alone: every allocation below is followed by a read that
@@ -92,15 +108,23 @@ public sealed partial class EntityStore
         }
         var free = ReadFreeList(stream, freeCount);
         ValidateSlots(free, freeCount, highWater, alive, gens.ToArray(), "snapshot");
-        var staged = new Array[_columns.Count];
-        Span<byte> ch = stackalloc byte[12];
-        for (int i = 0; i < _columns.Count; i++)
+        var staged = new Array?[_columns.Count];
+        for (int i = 0; i < columnCount; i++)
         {
-            var c = _columns[i];
-            stream.ReadExactly(ch);
-            if (BitConverter.ToUInt64(ch.Slice(0, 8)) != c.TypeHash || BitConverter.ToInt32(ch.Slice(8, 4)) != c.Stride)
-                throw new InvalidDataException($"Snapshot column {i} does not match registered column {c.Name}.");
-            staged[i] = c.ReadChunks(stream, chunks, highWater);
+            var (target, read, stride) = ReadColumnHeader(stream, i, upgrades, "Snapshot");
+            if (target < 0)
+            {
+                for (int k = 0; k < chunks; k++) Skip(stream, (long)stride * UsedInChunk(k, highWater));
+                continue;
+            }
+            if (staged[target] != null) throw new InvalidDataException($"Two snapshot columns feed column {_columns[target].Name}.");
+            staged[target] = _columns[target].ReadChunks(stream, chunks, highWater, read);
+        }
+        for (int i = 0; i < staged.Length; i++)
+        {
+            if (staged[i] != null) continue;
+            RequireAdded(_columns[i], upgrades, "Snapshot");
+            staged[i] = _columns[i].ZeroChunks(chunks);
         }
 
         _generations.Clear();
@@ -109,17 +133,87 @@ public sealed partial class EntityStore
         _freeCount = freeCount;
         _highWater = highWater;
         _alive = alive;
-        for (int i = 0; i < _columns.Count; i++) _columns[i].Adopt(staged[i]);
+        for (int i = 0; i < _columns.Count; i++) _columns[i].Adopt(staged[i]!);
         _chainId = chainId;
         _sequence = sequence;
+        _chainUpgrades = upgrades;
         Checkpoint();
     }
 
+    private static void CheckVersion(ReadOnlySpan<byte> head, uint magic, int supported, string what)
+    {
+        if (BitConverter.ToUInt32(head) != magic) throw new InvalidDataException($"Not an entity {what}.");
+        int version = BitConverter.ToInt32(head.Slice(4));
+        if (version > supported)
+            throw new InvalidDataException($"The entity {what} has version {version}; this library reads version {supported}. It was written by a newer release.");
+        if (version != supported)
+            throw new InvalidDataException($"Unsupported entity {what} version {version}; this library reads version {supported}.");
+    }
+
+    private const int MaxSavedColumns = 4096;
+
+    private void CheckColumnCount(int saved, ColumnUpgrades? upgrades, string what)
+    {
+        if (upgrades == null ? saved != _columns.Count : (uint)saved > MaxSavedColumns)
+            throw new InvalidDataException($"{what} has {saved} columns but {_columns.Count} are registered.");
+    }
+
+    /// <summary>Reads the header of saved column <paramref name="i"/> and decides which registered column it feeds (-1 = none, skip it).</summary>
+    private (int Target, ColumnUpgrades.ChunkReader? Read, int Stride) ReadColumnHeader(Stream stream, int i, ColumnUpgrades? upgrades, string what)
+    {
+        Span<byte> ch = stackalloc byte[12];
+        stream.ReadExactly(ch);
+        ulong hash = BitConverter.ToUInt64(ch);
+        int stride = BitConverter.ToInt32(ch.Slice(8));
+        if (upgrades == null)
+        {
+            var c = _columns[i];
+            if (hash != c.TypeHash || stride != c.Stride)
+                throw new InvalidDataException($"{what} column {i} does not match registered column {c.Name}.");
+            return (i, null, stride);
+        }
+
+        if (stride <= 0) throw new InvalidDataException($"{what} column {i} has an invalid size.");
+        // A rule wins over a matching name: the struct may have kept its name and size and still mean something else.
+        if (upgrades.Find(hash) is { } rule)
+        {
+            if (rule.Target == null) return (-1, null, stride);
+            if (stride != rule.Stride)
+                throw new InvalidDataException($"{what} column {rule.SavedName} has {stride} bytes per entity but its upgrade reads {rule.Stride}.");
+            int target = _columns.FindIndex(c => c.ElementType == rule.Target);
+            if (target < 0) throw new InvalidDataException($"{what} column {rule.SavedName} upgrades to {rule.Target.Name}, which is not registered.");
+            return (target, rule.Read, stride);
+        }
+        int same = _columns.FindIndex(c => c.TypeHash == hash);
+        if (same < 0) throw new InvalidDataException($"{what} column {i} matches no registered column and no upgrade names it.");
+        if (stride != _columns[same].Stride)
+            throw new InvalidDataException($"{what} column {_columns[same].Name} has {stride} bytes per entity but the registered one has {_columns[same].Stride}, and no upgrade converts it.");
+        return (same, null, stride);
+    }
+
+    private static void RequireAdded(ColumnBase column, ColumnUpgrades? upgrades, string what)
+    {
+        if (upgrades == null || !upgrades.IsAdded(column.ElementType))
+            throw new InvalidDataException($"{what} has no column for {column.Name}, and no upgrade says it was added.");
+    }
+
+    private static void Skip(Stream stream, long bytes)
+    {
+        Span<byte> block = stackalloc byte[1024];
+        while (bytes > 0)
+        {
+            int n = (int)Math.Min(bytes, block.Length);
+            stream.ReadExactly(block.Slice(0, n));
+            bytes -= n;
+        }
+    }
+
     /// <summary>
-    /// True once a <see cref="Save"/> or <see cref="Load"/> has established a baseline, which
-    /// <see cref="SaveDelta"/> needs.
+    /// True once a <see cref="Save"/> or <see cref="Load(Stream)"/> has established a baseline, which
+    /// <see cref="SaveDelta"/> needs. False after <see cref="Load(Stream, ColumnUpgrades)"/> until the next
+    /// <see cref="Save"/>: a delta in today's columns cannot follow a snapshot in yesterday's.
     /// </summary>
-    public bool CanSaveDelta => _hasCheckpoint;
+    public bool CanSaveDelta => _hasCheckpoint && _chainUpgrades == null;
 
     /// <summary>
     /// Writes only what changed since the last <see cref="Save"/>, <see cref="Load"/>, <see cref="SaveDelta"/>
@@ -133,6 +227,7 @@ public sealed partial class EntityStore
     public void SaveDelta(Stream stream)
     {
         if (!_hasCheckpoint) throw new InvalidOperationException("Call Save or Load first: a delta needs a baseline.");
+        if (_chainUpgrades != null) throw new InvalidOperationException("The snapshot was loaded through column upgrades: call Save to start a chain in the current layout.");
         int chunks = UsedChunks;
         var genHash = HashGenerations(chunks);
         var genDirty = DirtyChunks(_genBaseline, genHash);
@@ -194,8 +289,7 @@ public sealed partial class EntityStore
         if (!_hasCheckpoint) throw new InvalidOperationException("Load the full snapshot first.");
         Span<byte> head = stackalloc byte[48];
         stream.ReadExactly(head);
-        if (BitConverter.ToUInt32(head.Slice(0, 4)) != DeltaMagic || BitConverter.ToInt32(head.Slice(4, 4)) != DeltaVersion)
-            throw new InvalidDataException("Not an entity delta, or an unsupported version.");
+        CheckVersion(head, DeltaMagic, DeltaVersion, "delta");
         ulong chainId = BitConverter.ToUInt64(head.Slice(8, 8));
         ulong baseSeq = BitConverter.ToUInt64(head.Slice(16, 8));
         ulong newSeq = BitConverter.ToUInt64(head.Slice(24, 8));
@@ -212,8 +306,7 @@ public sealed partial class EntityStore
         if (highWater < _highWater || freeCount < 0 || freeCount > highWater || alive < 0 || alive > highWater
             || (long)alive + freeCount != highWater)
             throw new InvalidDataException("Corrupt entity delta header.");
-        if (columnCount != _columns.Count)
-            throw new InvalidDataException($"Delta has {columnCount} columns but {_columns.Count} are registered.");
+        CheckColumnCount(columnCount, _chainUpgrades, "Delta");
 
         int chunks = (highWater + ChunkSize - 1) >> ChunkShift;
         int firstNewChunk = UsedChunks;
@@ -229,20 +322,29 @@ public sealed partial class EntityStore
             stream.ReadExactly(MemoryMarshal.AsBytes(genData[j].AsSpan(0, UsedInChunk(genIdx[j], highWater))));
         }
         var colIdx = new int[_columns.Count][];
-        var colData = new Array[_columns.Count];
-        Span<byte> ch = stackalloc byte[12];
-        for (int i = 0; i < _columns.Count; i++)
+        var colData = new Array?[_columns.Count];
+        for (int i = 0; i < columnCount; i++)
         {
-            var c = _columns[i];
-            stream.ReadExactly(ch);
-            if (BitConverter.ToUInt64(ch.Slice(0, 8)) != c.TypeHash || BitConverter.ToInt32(ch.Slice(8, 4)) != c.Stride)
-                throw new InvalidDataException($"Delta column {i} does not match registered column {c.Name}.");
+            var (target, read, stride) = ReadColumnHeader(stream, i, _chainUpgrades, "Delta");
             int n = ReadCount(stream, chunks);
-            colIdx[i] = new int[n];
-            for (int j = 0; j < n; j++) colIdx[i][j] = -1;
-            colData[i] = c.ReadDirty(stream, colIdx[i], chunks, highWater);
-            RequireNewChunks(colIdx[i], firstNewChunk, chunks);
+            if (target < 0)
+            {
+                for (int j = 0, previous = -1; j < n; j++)
+                {
+                    previous = ReadChunkIndex(stream, chunks, previous);
+                    Skip(stream, (long)stride * UsedInChunk(previous, highWater));
+                }
+                continue;
+            }
+            if (colData[target] != null) throw new InvalidDataException($"Two delta columns feed column {_columns[target].Name}.");
+            var indices = new int[n];
+            for (int j = 0; j < n; j++) indices[j] = -1;
+            colData[target] = _columns[target].ReadDirty(stream, indices, chunks, highWater, read);
+            colIdx[target] = indices;
+            RequireNewChunks(indices, firstNewChunk, chunks);
         }
+        for (int i = 0; i < colData.Length; i++)
+            if (colData[i] == null) RequireAdded(_columns[i], _chainUpgrades, "Delta");
         RequireNewChunks(genIdx, firstNewChunk, chunks);
 
         // The free list must describe the generations as they will be after this delta applies.
@@ -254,7 +356,8 @@ public sealed partial class EntityStore
         // Every new chunk is present in the payload (RequireNewChunks), so this allocates no more than the delta carried.
         while (_generations.Count < chunks) AddChunk();
         for (int j = 0; j < genCount; j++) _generations[genIdx[j]] = genData[j];
-        for (int i = 0; i < _columns.Count; i++) _columns[i].ApplyDirty(colIdx[i], colData[i]);
+        for (int i = 0; i < _columns.Count; i++)
+            if (colData[i] is { } data) _columns[i].ApplyDirty(colIdx[i], data);
         _free = free;
         _freeCount = freeCount;
         _highWater = highWater;

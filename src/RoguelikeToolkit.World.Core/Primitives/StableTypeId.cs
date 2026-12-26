@@ -11,10 +11,12 @@ namespace RoguelikeToolkit.World.Core.Primitives;
 internal static class StableTypeId
 {
     /// <summary>FNV-1a 64 over <see cref="Name"/>.</summary>
-    public static ulong Hash(Type type)
+    public static ulong Hash(Type type) => Hash(Name(type));
+
+    /// <summary>The id of a type known only by the <see cref="Name"/> it was saved under.</summary>
+    public static ulong Hash(string name)
     {
         ulong hash = 14695981039346656037ul;
-        string name = Name(type);
         for (int i = 0; i < name.Length; i++)
         {
             hash ^= (byte)name[i];

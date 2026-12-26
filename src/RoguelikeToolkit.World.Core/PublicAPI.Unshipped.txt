@@ -4601,3 +4601,14 @@ RoguelikeToolkit.World.Core.Names.CultureData.RealmNameKinds.set -> void
 static RoguelikeToolkit.World.Core.Names.FantasyNameGenerator.RealmNaming(string! race, string! culture, string! form, RoguelikeToolkit.World.Core.Names.NameDataStore? store = null) -> (System.Collections.Generic.IReadOnlyList<string!>! Kinds, System.Collections.Generic.IReadOnlyList<string!>! Titles)
 RoguelikeToolkit.World.Core.History.TurnView.BorderingPolities(int polityId) -> System.Collections.Generic.IReadOnlyList<int>!
 RoguelikeToolkit.World.Core.History.TurnView.FrontierTiles(int from, int into) -> System.Collections.Generic.IReadOnlyList<int>!
+RoguelikeToolkit.World.Core.Entities.ColumnUpgrades
+RoguelikeToolkit.World.Core.Entities.ColumnUpgrades.Added<T>() -> RoguelikeToolkit.World.Core.Entities.ColumnUpgrades!
+RoguelikeToolkit.World.Core.Entities.ColumnUpgrades.ColumnUpgrades() -> void
+RoguelikeToolkit.World.Core.Entities.ColumnUpgrades.Convert<TOld, T>(string! savedName, System.Func<TOld, T>! convert) -> RoguelikeToolkit.World.Core.Entities.ColumnUpgrades!
+RoguelikeToolkit.World.Core.Entities.ColumnUpgrades.Drop(string! savedName) -> RoguelikeToolkit.World.Core.Entities.ColumnUpgrades!
+RoguelikeToolkit.World.Core.Entities.ColumnUpgrades.Rename<T>(string! savedName) -> RoguelikeToolkit.World.Core.Entities.ColumnUpgrades!
+RoguelikeToolkit.World.Core.Entities.EntityStore.Load(System.IO.Stream! stream, RoguelikeToolkit.World.Core.Entities.ColumnUpgrades! upgrades) -> void
+RoguelikeToolkit.World.Core.World.GeneratorVersion.get -> int
+RoguelikeToolkit.World.Core.World.SavePlanet(System.IO.Stream! stream) -> void
+RoguelikeToolkit.World.Core.WorldBuilder.Load(System.IO.Stream! planet, RoguelikeToolkit.World.Core.History.HistoryCatalog? history = null) -> RoguelikeToolkit.World.Core.World!
+static RoguelikeToolkit.World.Core.WorldBuilder.GeneratorVersion.get -> int
