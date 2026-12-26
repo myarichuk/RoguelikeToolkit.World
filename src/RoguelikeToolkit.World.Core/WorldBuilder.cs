@@ -265,7 +265,7 @@ public sealed class WorldBuilder
     /// even when this library's generator has moved on. Seed, size, plate count and planet parameters come from the save and
     /// replace this builder's; hand-edit and land-use layers are present when the save has them. The rest of the builder
     /// (stages, their settings, history options) is what <see cref="World.Recompute"/> and
-    /// <see cref="World.RegenerateHistory"/> will run, so configure it as for the original <see cref="Build"/>.
+    /// <see cref="World.RegenerateHistory"/> will run, so configure it as for the original <see cref="Build()"/>.
     /// </summary>
     /// <param name="planet">Stream positioned at the start of a saved planet; it is left positioned just after it.</param>
     /// <param name="history">The history saved with the planet (<see cref="HistoryCatalog.Load"/>), or null for an empty one. The world takes it over.</param>
