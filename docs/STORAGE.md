@@ -95,7 +95,21 @@ restored.LoadDelta(d1);
 restored.LoadDelta(d2);
 ```
 
-Writes go through spans and refs, so changes are found by hashing each chunk (64-bit) rather than by hooks: you never mark anything dirty. A delta holds the whole free list plus every generation and column chunk whose bytes differ (new chunks always count), so a single edit costs about one 1024-slot chunk per column it touches. A delta applies only to the chain it came from and only in order; a stray, skipped or stale delta throws `InvalidDataException` and leaves the store unchanged. A new full `Save` starts a new chain, so older deltas stop applying. Compact by saving a fresh full snapshot and discarding the old chain. Snapshot format is v3 (adds the chain id and step), so older v2 snapshots are rejected.
+Writes go through spans and refs, so changes are found by hashing each chunk (64-bit) rather than by hooks: you never mark anything dirty. A delta holds the whole free list plus every generation and column chunk whose bytes differ (new chunks always count), so a single edit costs about one 1024-slot chunk per column it touches. A delta applies only to the chain it came from and only in order; a stray, skipped or stale delta throws `InvalidDataException` and leaves the store unchanged. A new full `Save` starts a new chain, so older deltas stop applying. Compact by saving a fresh full snapshot and discarding the old chain. Snapshots are format 4 and deltas format 2; other versions are rejected.
+
+When a release changes the columns, load older snapshots through `ColumnUpgrades`. Entity ids are kept, so handles stored elsewhere stay valid:
+
+```csharp
+store.Load(full, new ColumnUpgrades()
+    .Convert<PersonV1, Person>("Person", old => new Person { NameSeed = old.NameSeed, Mood = 50 }) // PersonV1: frozen copy of the old struct
+    .Rename<Place>("Position")       // same layout, new name
+    .Drop("Smell")                   // the game no longer has it
+    .Added<Faction>());              // new column, starts zeroed
+store.LoadDelta(d1);                 // older deltas of that chain go through the same rules
+store.Save(upgraded);                // required before the next SaveDelta
+```
+
+Saved columns are named by their struct's type name without the namespace (`Outer+Inner` when nested). The store cannot tell which release wrote a snapshot, nor notice that a struct changed meaning while keeping its name and size, so record a save version and register the rules that apply to it. Anything left unexplained throws `InvalidDataException` and leaves the store unchanged.
 
 ### Measured (300k entities on a 163,842-hex planet, Release)
 

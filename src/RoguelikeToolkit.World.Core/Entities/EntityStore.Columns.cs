@@ -14,10 +14,12 @@ public sealed partial class EntityStore
         internal abstract void AddChunk();
         internal abstract void Clear(int slot);
         internal abstract void WriteChunk(Stream stream, int chunk, int used);
-        internal abstract Array ReadChunks(Stream stream, int chunks, int highWater);
+        internal abstract Type ElementType { get; }
+        internal abstract Array ReadChunks(Stream stream, int chunks, int highWater, ColumnUpgrades.ChunkReader? read);
+        internal abstract Array ZeroChunks(int chunks);
         internal abstract void Adopt(Array chunks);
         internal abstract ulong[] HashChunks(int chunks, int highWater);
-        internal abstract Array ReadDirty(Stream stream, int[] indices, int chunks, int highWater);
+        internal abstract Array ReadDirty(Stream stream, int[] indices, int chunks, int highWater, ColumnUpgrades.ChunkReader? read);
         internal abstract void ApplyDirty(int[] indices, Array staged);
         internal ulong[] Baseline = Array.Empty<ulong>();
     }
@@ -63,6 +65,7 @@ public sealed partial class EntityStore
         internal override ulong TypeHash => StableTypeId.Hash(typeof(T));
         internal override unsafe int Stride => sizeof(T);
         internal override string Name => typeof(T).Name;
+        internal override Type ElementType => typeof(T);
 
         internal override void AddChunk() => _chunks.Add(new T[ChunkSize]);
         internal override void Clear(int slot) => _chunks[slot >> ChunkShift][slot & ChunkMask] = default;
@@ -70,16 +73,27 @@ public sealed partial class EntityStore
         internal override void WriteChunk(Stream stream, int chunk, int used)
             => stream.Write(MemoryMarshal.AsBytes(_chunks[chunk].AsSpan(0, used)));
 
-        internal override Array ReadChunks(Stream stream, int chunks, int highWater)
+        // A column saved in an older layout brings its own reader, which hands back chunks already converted to T.
+        private static T[] ReadChunk(Stream stream, int used, ColumnUpgrades.ChunkReader? read)
+        {
+            if (read != null) return (T[])read(stream, used);
+            var chunk = new T[ChunkSize];
+            stream.ReadExactly(MemoryMarshal.AsBytes(chunk.AsSpan(0, used)));
+            return chunk;
+        }
+
+        internal override Array ReadChunks(Stream stream, int chunks, int highWater, ColumnUpgrades.ChunkReader? read)
         {
             var staged = new List<T[]>();   // grown as data arrives; the count comes from an untrusted header
-            for (int k = 0; k < chunks; k++)
-            {
-                var chunk = new T[ChunkSize];
-                stream.ReadExactly(MemoryMarshal.AsBytes(chunk.AsSpan(0, UsedInChunk(k, highWater))));
-                staged.Add(chunk);
-            }
+            for (int k = 0; k < chunks; k++) staged.Add(ReadChunk(stream, UsedInChunk(k, highWater), read));
             return staged.ToArray();
+        }
+
+        internal override Array ZeroChunks(int chunks)
+        {
+            var zero = new T[chunks][];
+            for (int k = 0; k < chunks; k++) zero[k] = new T[ChunkSize];
+            return zero;
         }
 
         internal override void Adopt(Array chunks)
@@ -97,7 +111,7 @@ public sealed partial class EntityStore
         }
 
         // Fills `indices` (pre-sized to the dirty count) while reading each chunk's payload.
-        internal override Array ReadDirty(Stream stream, int[] indices, int chunks, int highWater)
+        internal override Array ReadDirty(Stream stream, int[] indices, int chunks, int highWater, ColumnUpgrades.ChunkReader? read)
         {
             var staged = new T[indices.Length][];
             int previous = -1;
@@ -105,8 +119,7 @@ public sealed partial class EntityStore
             {
                 indices[j] = ReadChunkIndex(stream, chunks, previous);
                 previous = indices[j];
-                staged[j] = new T[ChunkSize];
-                stream.ReadExactly(MemoryMarshal.AsBytes(staged[j].AsSpan(0, UsedInChunk(indices[j], highWater))));
+                staged[j] = ReadChunk(stream, UsedInChunk(indices[j], highWater), read);
             }
             return staged;
         }

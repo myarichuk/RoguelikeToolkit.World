@@ -516,9 +516,27 @@ TileFeatureInfo info = world.GetTileFeatures(tileIndex, sites: mySiteCatalog);
 Console.WriteLine($"biome {info.Biome}, river {info.IsRiver}, sites: {info.Sites.Length}");
 ```
 
+## Saving the planet
+
+The same seed gives the same planet only for the same release: when the generator improves, an old seed draws a new map. A save that must keep its map stores the planet, not just the seed:
+
+```csharp
+world.SavePlanet(planetStream);          // tile layers, hand edits, rivers, lakes, ranges, deposits
+world.History.Save(historyStream);       // the simulated history has its own stream
+
+using var restored = new WorldBuilder().Load(planetStream, HistoryCatalog.Load(historyStream));
+```
+
+`Load` generates nothing. Seed, size, plate count and planet parameters come from the save, and so do the hand-edit and land-use layers when it has them. Give the builder the same stages and settings as the original only if you call `Recompute()` or `RegenerateHistory()` on the loaded world; a custom insolation model must always be passed again, since code cannot be saved. Raw size is about 1 MB at size 5, 4 MB at size 6 and 15 MB at size 7; it compresses to a bit more than half.
+
+- `WorldBuilder.GeneratorVersion` goes up whenever the generator's output changes. `world.GeneratorVersion` is the version that made this planet, so the two differ on a planet from an older release.
+- `Recompute()` re-derives the terrain with the running release's stages. On a planet from an older generator that can move more than the edit did.
+- Region and local maps are derived when asked for and are not part of the save. A map the player has changed or must find unchanged after an update is the game's to store.
+- A damaged, cut-short or newer save throws `InvalidDataException`.
+
 ## Persistence: overrides and location bindings
 
-Generation is a pure function - same seed, same map, forever. But games change things: the party burns down a forest, your campaign tool turns a tile into a named location with a tavern. The library handles this the same way it handles history: it doesn't store anything itself, it *consumes* a game-owned store at query time. Null store means pure geography (zero migration cost); plug one in and queries apply your deltas.
+Generation is a pure function - same release, same seed, same map (to keep a map across releases, see [Saving the planet](#saving-the-planet)). But games change things: the party burns down a forest, your campaign tool turns a tile into a named location with a tavern. The library handles this the same way it handles history: it doesn't store anything itself, it *consumes* a game-owned store at query time. Null store means pure geography (zero migration cost); plug one in and queries apply your deltas.
 
 ```csharp
 var materialized = new MaterializationStore();   // in-memory; implement the

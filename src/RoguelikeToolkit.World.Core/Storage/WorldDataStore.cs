@@ -314,15 +314,24 @@ public unsafe class WorldDataStore : IDisposable
         }
     }
 
-    /// <summary>Zeroes one registered layer (all tiles).</summary>
-    public void ClearLayer(Type type)
+    /// <summary>Every registered layer and table in storage order; <c>TableRows</c> is 0 for a per-tile layer.</summary>
+    internal List<(Type Type, ulong TypeHash, int Stride, int TableRows)> Layers()
+        => _layerOffsets.OrderBy(kv => kv.Value)
+            .Select(kv => (kv.Key, LayerNameHash(kv.Key), _layerStrides[kv.Key], _tableLengths.GetValueOrDefault(kv.Key)))
+            .ToList();
+
+    /// <summary>The raw bytes of one registered layer or table.</summary>
+    internal Span<byte> LayerBytes(Type type)
     {
         if (_ptr == null) throw new InvalidOperationException("Store not allocated. Call Allocate() first.");
         if (!_layerOffsets.TryGetValue(type, out long offset))
             throw new ArgumentException($"Layer of type {type.Name} is not registered.");
         long bytes = (long)_layerStrides[type] * _tableLengths.GetValueOrDefault(type, _tileCount);
-        new Span<byte>(_ptr + _dataOffset + offset, checked((int)bytes)).Clear();
+        return new Span<byte>(_ptr + _dataOffset + offset, checked((int)bytes));
     }
+
+    /// <summary>Zeroes one registered layer (all tiles).</summary>
+    public void ClearLayer(Type type) => LayerBytes(type).Clear();
 
     /// <summary>True when a layer or table of this type is registered. Non-generic form of <see cref="IsLayerRegistered{T}"/>.</summary>
     public bool IsLayerRegistered(Type type) => _layerOffsets.ContainsKey(type);
